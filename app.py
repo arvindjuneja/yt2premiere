@@ -91,6 +91,51 @@ def detect_js_runtimes() -> dict:
     return {name: {} for name in JS_RUNTIMES if shutil.which(name)}
 
 
+# "Browser cookies" option: lets yt-dlp reuse the user's YouTube sign-in when
+# YouTube answers with "Sign in to confirm you're not a bot".
+COOKIES_OFF = "Off"
+COOKIE_BROWSERS = ["Firefox", "Chrome", "Edge", "Brave"] + (["Safari"] if IS_MAC else [])
+
+
+def _browser_profile_dirs() -> dict[str, str]:
+    """Where each browser keeps its profile on this OS (used to detect it)."""
+    home = Path.home()
+    if IS_MAC:
+        base = home / "Library" / "Application Support"
+        return {
+            "Firefox": str(base / "Firefox" / "Profiles"),
+            "Chrome": str(base / "Google" / "Chrome"),
+            "Edge": str(base / "Microsoft Edge"),
+            "Brave": str(base / "BraveSoftware" / "Brave-Browser"),
+        }
+    if IS_WINDOWS:
+        roaming = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+        local = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+        return {
+            "Firefox": str(roaming / "Mozilla" / "Firefox" / "Profiles"),
+            "Chrome": str(local / "Google" / "Chrome" / "User Data"),
+            "Edge": str(local / "Microsoft" / "Edge" / "User Data"),
+            "Brave": str(local / "BraveSoftware" / "Brave-Browser" / "User Data"),
+        }
+    return {
+        "Firefox": str(home / ".mozilla" / "firefox"),
+        "Chrome": str(home / ".config" / "google-chrome"),
+        "Edge": str(home / ".config" / "microsoft-edge"),
+        "Brave": str(home / ".config" / "BraveSoftware" / "Brave-Browser"),
+    }
+
+
+def _detect_browsers() -> list[str]:
+    """Browsers found on this machine, most reliable for cookie reading first.
+
+    Firefox leads because its cookie store is readable everywhere; Chromium
+    browsers on Windows often refuse. Safari is never auto-suggested: it needs
+    Full Disk Access, so it stays a manual choice.
+    """
+    dirs = _browser_profile_dirs()
+    return [b for b in COOKIE_BROWSERS if b in dirs and os.path.isdir(dirs[b])]
+
+
 class _Tooltip:
     """Lightweight hover tooltip (used for the full output path)."""
 
@@ -132,8 +177,8 @@ class App(ctk.CTk):
         super().__init__()
 
         self.title("YT → Premiere")
-        self.geometry("720x860")
-        self.minsize(640, 760)
+        self.geometry("720x890")
+        self.minsize(640, 800)
 
         icon_path = os.path.join(_resource_dir(), "assets", "icon.ico")
         if IS_WINDOWS and os.path.isfile(icon_path):
@@ -290,10 +335,32 @@ class App(ctk.CTk):
             command=self._browse_dir, **ghost,
         ).pack(side="left")
 
+        cookies_label = ctk.CTkLabel(
+            opt_frame, text="Browser cookies",
+            font=ctk.CTkFont(size=13),
+        )
+        cookies_label.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 10))
+
+        self.cookies_var = ctk.StringVar(value=COOKIES_OFF)
+        self.cookies_menu = ctk.CTkOptionMenu(
+            opt_frame, variable=self.cookies_var,
+            values=[COOKIES_OFF] + COOKIE_BROWSERS,
+            width=240, height=36, corner_radius=8,
+            font=ctk.CTkFont(size=13),
+            dropdown_font=ctk.CTkFont(size=13),
+        )
+        self.cookies_menu.grid(row=4, column=1, sticky="e", padx=16, pady=(0, 10))
+        cookies_hint = (
+            "Use your YouTube sign-in from this browser.\n"
+            "Turn it on if YouTube asks to confirm you're not a bot."
+        )
+        _Tooltip(cookies_label, lambda: cookies_hint)
+        _Tooltip(self.cookies_menu, lambda: cookies_hint)
+
         ctk.CTkLabel(
             opt_frame, text="Appearance",
             font=ctk.CTkFont(size=13),
-        ).grid(row=4, column=0, sticky="w", padx=16, pady=(0, 14))
+        ).grid(row=5, column=0, sticky="w", padx=16, pady=(0, 14))
 
         self.appearance_seg = ctk.CTkSegmentedButton(
             opt_frame, values=["Light", "Dark"],
@@ -301,7 +368,7 @@ class App(ctk.CTk):
             font=ctk.CTkFont(size=12),
         )
         self.appearance_seg.set("Dark")
-        self.appearance_seg.grid(row=4, column=1, sticky="e", padx=16, pady=(0, 14))
+        self.appearance_seg.grid(row=5, column=1, sticky="e", padx=16, pady=(0, 14))
 
         # ── Progress ─────────────────────────────────────────────────────
         prog_frame = ctk.CTkFrame(self, corner_radius=12)
@@ -400,14 +467,21 @@ class App(ctk.CTk):
         )
 
     @staticmethod
+    def _needs_sign_in(msg: str) -> bool:
+        """True when YouTube refused the request until the user signs in."""
+        low = msg.lower().replace("’", "'")
+        return ("sign in to confirm" in low or "not a bot" in low
+                or "--cookies-from-browser" in low)
+
+    @staticmethod
     def _humanize_error(msg: str) -> str:
         low = msg.lower()
         if "unavailable" in low or "not available" in low:
             return ("This video is unavailable — it may be private, deleted, "
                     "age-restricted, or blocked in your region.")
-        if "sign in" in low or "confirm you" in low or "bot" in low:
-            return ("YouTube is asking to verify this request. Try again later, "
-                    "or pick a different video.")
+        if App._needs_sign_in(msg):
+            return ("YouTube is asking to confirm you're not a bot. Choose your "
+                    "browser under Options → Browser cookies and try again.")
         if "private video" in low:
             return "This is a private video and can't be downloaded."
         if "unsupported url" in low or "is not a valid url" in low:
@@ -503,7 +577,8 @@ class App(ctk.CTk):
         # here and hand the worker plain values.
         threading.Thread(
             target=self._run_queue,
-            args=(urls, self.quality_var.get(), self.prefer_h264_var.get()),
+            args=(urls, self.quality_var.get(), self.prefer_h264_var.get(),
+                  self.cookies_var.get()),
             daemon=True,
         ).start()
 
@@ -653,11 +728,15 @@ class App(ctk.CTk):
 
     # ── Download ─────────────────────────────────────────────────────────
 
-    def _run_queue(self, urls: list, quality: str, prefer_h264: bool):
+    def _run_queue(self, urls: list, quality: str, prefer_h264: bool,
+                   browser: str = COOKIES_OFF):
         fmt = self._build_format(quality, prefer_h264)
         is_audio = quality == AUDIO_ONLY
 
         done, failures, cancelled = 0, [], False
+        # Links left untouched because of a problem that would hit every one of
+        # them: YouTube's bot check ("sign_in") or unreadable cookies ("cookies").
+        blocked, block_reason = [], None
 
         for idx, url in enumerate(urls, start=1):
             if self.cancel_requested:
@@ -671,7 +750,7 @@ class App(ctk.CTk):
             self._ui(self._set_status, f"[{idx}/{len(urls)}] fetching video info…")
 
             try:
-                self._download_one(url, fmt, is_audio)
+                self._download_one(url, fmt, is_audio, browser)
                 done += 1
             except _Cancelled:
                 cancelled = True
@@ -681,14 +760,31 @@ class App(ctk.CTk):
                 if self.cancel_requested:
                     cancelled = True
                     break
-                failures.append((url, self._humanize_error(str(exc))))
+                msg = str(exc)
+                sign_in = self._needs_sign_in(msg)
+                if sign_in and browser == COOKIES_OFF:
+                    blocked, block_reason = urls[idx - 1:], "sign_in"
+                    break
+                if not sign_in and browser != COOKIES_OFF and "cookie" in msg.lower():
+                    blocked, block_reason = urls[idx - 1:], "cookies"
+                    break
+                if sign_in:
+                    failures.append((url, (
+                        f"YouTube refused the request even with your {browser} "
+                        f"cookies. Make sure you're signed in to YouTube in "
+                        f"{browser}, or pick another browser under Browser cookies."
+                    )))
+                else:
+                    failures.append((url, self._humanize_error(msg)))
 
             self._ui(self.queue_bar.set, idx / len(urls))
             self._ui(self._set_queue_label, f"{done} / {len(urls)} done")
 
-        self._ui(self._on_queue_done, done, failures, cancelled, len(urls), is_audio)
+        self._ui(self._on_queue_done, done, failures, cancelled, len(urls), is_audio,
+                 blocked, block_reason, browser)
 
-    def _download_one(self, url: str, fmt: str, is_audio: bool):
+    def _download_one(self, url: str, fmt: str, is_audio: bool,
+                      browser: str = COOKIES_OFF):
         outtmpl = os.path.join(self.output_dir, "%(title)s.%(ext)s")
 
         ydl_opts: dict = {
@@ -709,6 +805,10 @@ class App(ctk.CTk):
 
         if os.path.isdir(FFMPEG_DIR):
             ydl_opts["ffmpeg_location"] = FFMPEG_DIR
+
+        if browser != COOKIES_OFF:
+            # (browser, profile, keyring, container) — defaults for the rest.
+            ydl_opts["cookiesfrombrowser"] = (browser.lower(), None, None, None)
 
         if is_audio:
             ydl_opts["postprocessors"] = [
@@ -750,7 +850,9 @@ class App(ctk.CTk):
             self._ensure_compatible(path, info.get("duration") or 0)
 
     def _on_queue_done(self, done: int, failures: list, cancelled: bool,
-                       total: int, is_audio: bool):
+                       total: int, is_audio: bool, blocked: list = (),
+                       block_reason: str | None = None,
+                       browser: str = COOKIES_OFF):
         self.downloading = False
         self.cancel_requested = False
         self._progress_indeterminate(False)
@@ -776,6 +878,18 @@ class App(ctk.CTk):
                 f"Saved {done} of {total} to:\n{self.output_dir}\n\n"
                 f"Failed ({len(failures)}):\n\n{preview}",
             )
+
+        if blocked:
+            # Leave only the links that still need downloading in the box, so
+            # a retry (automatic or manual) doesn't redo the finished ones.
+            self._set_urls(list(blocked))
+            if block_reason == "sign_in":
+                self._on_sign_in_required(len(blocked))
+            else:
+                self._on_cookie_read_failed(browser, len(blocked))
+            return
+
+        if failures:
             return
 
         self.queue_bar.set(1.0)
@@ -784,6 +898,59 @@ class App(ctk.CTk):
                 f"{self.output_dir}")
         if messagebox.askyesno("Complete", body + "\n\nOpen the folder now?"):
             self._open_folder(self.output_dir)
+
+    def _set_urls(self, urls: list):
+        self.url_box.delete("1.0", "end")
+        self.url_box.insert("1.0", "\n".join(urls))
+        self._refresh_count()
+
+    def _on_sign_in_required(self, pending: int):
+        """YouTube's bot check: offer to retry with the user's browser cookies."""
+        links = "1 link" if pending == 1 else f"{pending} links"
+        intro = (
+            "YouTube is asking to confirm you're not a bot. That's common and "
+            f"isn't a problem with your links — {links} still to download.\n\n"
+        )
+
+        found = _detect_browsers()
+        if not found:
+            self._set_status("YouTube wants a sign-in — choose a browser under Browser cookies")
+            messagebox.showinfo(
+                "YouTube wants a sign-in",
+                intro + "Sign in to YouTube in your browser, choose that browser "
+                "under Options → Browser cookies, and download again.",
+            )
+            return
+
+        pick = found[0]
+        self._set_status("YouTube wants a sign-in — use browser cookies to continue")
+        if messagebox.askyesno(
+            "YouTube wants a sign-in",
+            intro + f"Retry using your YouTube sign-in from {pick}?\n\n"
+            "Cookies are read on this computer and sent only to YouTube. "
+            "Signed in with a different browser? Click No and choose it under "
+            "Options → Browser cookies.",
+        ):
+            self.cookies_var.set(pick)
+            self._start_download()
+
+    def _on_cookie_read_failed(self, browser: str, pending: int):
+        self._set_status(f"Couldn't read cookies from {browser}")
+        links = "1 link was" if pending == 1 else f"{pending} links were"
+        tips = [f"• Check that {browser} is installed and signed in to YouTube."]
+        if IS_WINDOWS and browser != "Firefox":
+            tips.append(f"• Close {browser} completely and try again — on Windows, "
+                        "Chrome-based browsers often block this. Firefox is the "
+                        "most reliable choice.")
+        if browser == "Safari":
+            tips.append("• Safari needs Full Disk Access for this app "
+                        "(System Settings → Privacy & Security).")
+        tips.append("• Or pick another browser under Options → Browser cookies.")
+        messagebox.showerror(
+            "Couldn't read browser cookies",
+            f"The cookies from {browser} couldn't be read, so {links} not "
+            "downloaded.\n\n" + "\n".join(tips),
+        )
 
 
 if __name__ == "__main__":
