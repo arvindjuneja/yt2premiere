@@ -58,6 +58,7 @@ Browsers play them fine — but **Premiere Pro, Final Cut, and QuickTime** choke
 🌙 **Dark mode UI** — modern look, native feel on macOS & Windows  
 📋 **One-click paste** — grabs the URL straight from your clipboard  
 📊 **Live progress** — download speed, ETA, and progress bar  
+🍪 **Bot-check rescue** — when YouTube says *"Sign in to confirm you're not a bot"*, the app offers to retry with your browser's YouTube sign-in  
 
 <br/>
 
@@ -151,6 +152,24 @@ python app.py           REM or: run.bat
 <br/>
 
 ## 🩹 Troubleshooting
+
+<details>
+<summary><strong>"Sign in to confirm you're not a bot"</strong></summary>
+
+YouTube increasingly refuses anonymous downloads. When that happens the app asks whether to retry with the YouTube sign-in from a browser it found on your machine — click **Yes** and the download continues. You can also set it up front under **Options → Browser cookies** (Firefox, Chrome, Edge, Brave, Safari on macOS).
+
+- You need to be signed in to YouTube in the browser you pick.
+- Cookies are read locally and sent only to YouTube.
+- **Firefox is the most reliable choice.** On Windows, Chrome-based browsers often block cookie reading; Safari needs Full Disk Access.
+- YouTube may flag accounts used for heavy downloading — consider a secondary account.
+
+Still failing? Update yt-dlp (YouTube changes often) and install [Deno](https://deno.com/), which yt-dlp uses for full YouTube support:
+
+```bash
+pip install -U -r requirements.txt
+```
+
+</details>
 
 <details>
 <summary><strong>"No module named '_tkinter'"</strong></summary>
