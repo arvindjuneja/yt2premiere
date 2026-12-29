@@ -27,11 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Launch options:
     ///   --window         also open the panel as a regular window
     ///   --queue <text>   queue every YouTube link found in <text> and start
+    ///   --demo           open sample windows for screenshots (no downloads)
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model = Engine.shared.model
         model.onShowWindow = { [weak self] in self?.showWindow() }
 
         let args = CommandLine.arguments
+        if args.contains("--demo") { Demo.show() }
         if args.contains("--window") { showWindow() }
         if let flag = args.firstIndex(of: "--queue"), args.indices.contains(flag + 1) {
             model.text = args[flag + 1]
