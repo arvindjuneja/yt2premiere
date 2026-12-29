@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """YT → Premiere — Download YouTube clips as Premiere Pro-ready MP4s."""
 
+import atexit
+import datetime
+import http.client
+import importlib.metadata
+import importlib.util
+import io
 import json
 import os
 import platform
+import queue
 import re
 import shutil
 import subprocess
@@ -11,7 +18,11 @@ import sys
 import tempfile
 import threading
 import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
+from typing import NamedTuple
 
 import customtkinter as ctk
 import tkinter as tk
@@ -82,6 +93,12 @@ URL_RE = re.compile(
     r"(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/\S+",
     re.IGNORECASE,
 )
+
+
+def extract_urls(text: str) -> list[str]:
+    """Every YouTube link in the text, in order, without duplicates."""
+    return list(dict.fromkeys(m.rstrip(".,;)]}\"'") for m in URL_RE.findall(text)))
+
 
 # YouTube needs a JS runtime to hand out working stream URLs. Without one yt-dlp
 # falls back to a client that 403s on some videos and throttles the rest.
@@ -167,6 +184,385 @@ def _save_settings(data: dict) -> None:
         pass
 
 
+# ── File names ───────────────────────────────────────────────────────────────
+#
+# Videos are downloaded as "Title [id].mp4", so clips sharing a title can never
+# touch each other's files (partial ones included), and get the clean
+# "Title.mp4" once finished if that name is still free. Audio is worked on as
+# "Title [id].audio.*": extracting it deletes the source file, which must never
+# be a video saved earlier.
+
+AUDIO_MARK = ".audio"
+
+# Cut to 180 bytes, as the native app does: long titles in multi-byte scripts
+# would otherwise exceed the file name limit.
+NAME_TEMPLATE = "%(title).180B [%(id)s]"
+
+# Windows treats these as devices, with or without an extension.
+RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL",
+                  *(f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10))}
+
+HISTORY_LIMIT = 2000
+
+
+def _history_path() -> Path:
+    return _settings_path().with_name("downloads.json")
+
+
+def _load_history() -> dict:
+    try:
+        data = json.loads(_history_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _history_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _remember_download(path: str, video_id: str) -> None:
+    """Note which video a file holds, so the same link isn't fetched twice."""
+    try:
+        history = _load_history()
+        key = _history_key(path)
+        history.pop(key, None)  # re-insert as the newest entry
+        history[key] = [video_id, os.path.getsize(path)]
+        target = _history_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(dict(list(history.items())[-HISTORY_LIMIT:])),
+                          encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _already_downloaded(path: str, video_id: str) -> bool:
+    """True only if this very video is known to be the file at `path`."""
+    try:
+        return _load_history().get(_history_key(path)) == [video_id, os.path.getsize(path)]
+    except OSError:
+        return False
+
+
+def _final_names(path: str, video_id: str) -> list[str]:
+    """Names for a finished file, best first: "Title.mp4", "Title [id].mp4"."""
+    root, ext = os.path.splitext(path)
+    with_id = root.removesuffix(AUDIO_MARK)
+    clean = with_id.removesuffix(f" [{video_id}]")
+    name = os.path.basename(clean)
+    reserved = IS_WINDOWS and name.split(".")[0].rstrip().upper() in RESERVED_NAMES
+    if clean == with_id or not name or reserved:
+        return [path]
+    return [clean + ext, with_id + ext]
+
+
+def _claim_final_name(path: str, video_id: str) -> str:
+    """Give a finished file the best name that isn't taken."""
+    for target in _final_names(path, video_id):
+        if target == path:
+            break
+        try:
+            # Reserving the name first means an existing file is never replaced.
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except OSError:
+            continue
+        try:
+            os.replace(path, target)
+            return target
+        except OSError:
+            os.remove(target)
+            break
+    return path
+
+
+# ── yt-dlp version ───────────────────────────────────────────────────────────
+
+STALE_AFTER_DAYS = 60
+RELEASES_URL = "https://github.com/arvindjuneja/yt2premiere/releases/latest"
+
+
+def is_stale(version: str, today: datetime.date | None = None) -> bool:
+    """yt-dlp versions are dates; YouTube breaks builds older than two months."""
+    try:
+        year, month, day = (int(part) for part in version.split(".")[:3])
+        built = datetime.date(year, month, day)
+    except ValueError:
+        return False
+    return ((today or datetime.date.today()) - built).days > STALE_AFTER_DAYS
+
+
+def _update_command() -> list[str] | None:
+    """How to upgrade yt-dlp in this interpreter; None if there is no way to.
+
+    Environments made by uv have no pip module, but uv itself can do the job.
+    """
+    package = "yt-dlp[default]"
+    if importlib.util.find_spec("pip"):
+        return [sys.executable, "-m", "pip", "install", "--upgrade", package]
+    uv = shutil.which("uv")
+    if uv:
+        return [uv, "pip", "install", "--python", sys.executable, "--upgrade", package]
+    return None
+
+
+def update_ytdlp() -> str:
+    """Upgrade yt-dlp and return a line for the user. Runs off the main thread."""
+    cmd = _update_command()
+    if cmd is None:
+        return ("Can't update from here: this Python has no pip. "
+                "Reinstall the requirements, then restart the app.")
+    try:
+        before = importlib.metadata.version("yt-dlp")
+        result = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=600, **_SP_KWARGS,
+        )
+        if result.returncode != 0:
+            lines = (result.stderr or result.stdout).strip().splitlines()
+            return "Couldn't update yt-dlp: " + (lines[-1][:160] if lines else "unknown error")
+        importlib.invalidate_caches()
+        after = importlib.metadata.version("yt-dlp")
+    except (OSError, subprocess.SubprocessError, importlib.metadata.PackageNotFoundError) as exc:
+        return f"Couldn't update yt-dlp: {str(exc)[:160]}"
+    if after == before:
+        return f"yt-dlp {after} is the newest version available for this Python."
+    return f"yt-dlp updated to {after}. Restart the app to use it."
+
+
+# ── Browser extension ────────────────────────────────────────────────────────
+
+EXTENSION_PORT = 47823
+SERVER_NAME = "YT2Premiere-Python"
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+
+
+def _extension_port() -> int:
+    """The fixed port; YT2P_PORT overrides it for tests."""
+    try:
+        port = int(os.environ.get("YT2P_PORT", ""))
+        return port if 0 <= port <= 65535 else EXTENSION_PORT
+    except ValueError:
+        return EXTENSION_PORT
+
+
+def _another_copy_answers(port: int) -> bool:
+    """True if the program holding the port is another copy of this app."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+    try:
+        conn.request("GET", "/ping")
+        return json.loads(conn.getresponse().read(1024)).get("app") == SERVER_NAME
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+class ExtensionCookies:
+    """YouTube cookies sent by the extension, kept only while the app runs."""
+
+    @staticmethod
+    def path() -> Path:
+        # Next to the settings, i.e. private to this user, unlike a shared temp
+        # dir. The native app uses the same folder, hence the distinct name.
+        return _settings_path().with_name("python-extension-cookies.txt")
+
+    @classmethod
+    def save(cls, text: str) -> bool:
+        path = cls.path()
+        partial = path.with_name(path.name + ".new")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            partial.unlink(missing_ok=True)
+            # Created private from the start: these are session cookies.
+            fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            os.replace(partial, path)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    @classmethod
+    def read(cls) -> str | None:
+        try:
+            return cls.path().read_text(encoding="utf-8") or None
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
+    def forget(cls) -> None:
+        path = cls.path()
+        for leftover in (path, path.with_name(path.name + ".new")):
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+class Submission:
+    """Links from the extension, on their way to the Tk main thread."""
+
+    def __init__(self, urls: list[str], cookies: str | None, start: bool):
+        self.urls, self.cookies, self.start = urls, cookies, start
+        self._claim = threading.Lock()
+        self._reply: queue.Queue = queue.Queue(maxsize=1)
+
+    def claim(self) -> bool:
+        """Won by whichever side comes first: the app, or the timeout."""
+        return self._claim.acquire(blocking=False)
+
+    def answer(self, reply: dict) -> None:
+        self._reply.put(reply)
+
+    def wait(self, timeout: float) -> dict | None:
+        try:
+            return self._reply.get(timeout=timeout)
+        except queue.Empty:
+            if self.claim():
+                return None  # never picked up, and now never will be
+        try:
+            return self._reply.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+
+class ExtensionServer(ThreadingHTTPServer):
+    """A tiny HTTP endpoint on 127.0.0.1 for the browser extension.
+
+      GET  /ping  → is the app running?
+      POST /add   → {"urls": [...], "cookies": "<Netscape cookie file>", "start": true}
+
+    Any request carrying a web page's Origin is refused, so a site open in the
+    browser cannot queue downloads or plant cookies. So is one addressed to
+    another host name (a page using DNS rebinding).
+    """
+
+    daemon_threads = True
+    # On Windows this flag would let two apps share the port.
+    allow_reuse_address = not IS_WINDOWS
+    # The extension gives up after 10 s; it has to hear the answer before that.
+    reply_timeout = 8.0
+
+    def __init__(self, port: int):
+        self.submissions: queue.Queue[Submission] = queue.Queue()
+        super().__init__(("127.0.0.1", port), _ExtensionHandler)
+
+    def server_bind(self):
+        # HTTPServer would look up the host name here, which can stall startup.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def handle_error(self, request, client_address):
+        pass  # a client that hung up is not worth reporting
+
+    def start(self):
+        threading.Thread(target=self.serve_forever, args=(0.1,), daemon=True).start()
+
+    def stop(self):
+        self.shutdown()
+        self.server_close()
+
+
+class _ExtensionHandler(BaseHTTPRequestHandler):
+    server: ExtensionServer
+    protocol_version = "HTTP/1.1"
+    timeout = 10  # seconds a stalled client may hold its thread
+
+    def log_message(self, *_args):
+        pass  # there may be no console (stderr is None in a windowed build)
+
+    def _respond(self, status: int, data: dict):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        # Used by the base class for malformed requests and unknown methods.
+        self._respond(code, {"error": message or "bad request"})
+
+    def _read_body(self) -> bytes | None:
+        """The request body, or None once an error has been sent."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._respond(400, {"error": "bad Content-Length"})
+            return None
+        if length > MAX_REQUEST_BYTES:
+            # Swallow a moderate excess: closing with unread data resets the
+            # connection, and the client would miss the explanation.
+            left = min(length, 4 * MAX_REQUEST_BYTES)
+            while left > 0 and (chunk := self.rfile.read(min(left, 65536))):
+                left -= len(chunk)
+            self._respond(413, {"error": "too large"})
+            return None
+        return self.rfile.read(length)
+
+    def _allowed(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin is not None and not origin.startswith(("moz-extension://",
+                                                         "chrome-extension://")):
+            self._respond(403, {"error": "origin not allowed"})
+            return False
+        host = self.headers.get("Host")
+        if host is not None and re.sub(r":\d*$", "", host.lower()) not in (
+                "127.0.0.1", "localhost", "[::1]"):
+            self._respond(403, {"error": "host not allowed"})
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._allowed():
+            return
+        if self.path == "/ping":
+            self._respond(200, {"ok": True, "app": SERVER_NAME})
+        else:
+            self._respond(404, {"error": "unknown endpoint"})
+
+    def do_POST(self):
+        body = self._read_body()
+        if body is None or not self._allowed():
+            return
+        if self.path != "/add":
+            self._respond(404, {"error": "unknown endpoint"})
+            return
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            data = None
+        urls = data.get("urls") if isinstance(data, dict) else None
+        if not (isinstance(urls, list) and urls and all(isinstance(u, str) for u in urls)):
+            self._respond(400, {"error": 'expected {"urls": [...]}'})
+            return
+
+        cookies = data.get("cookies")
+        submission = Submission(
+            urls, cookies if isinstance(cookies, str) and cookies else None,
+            data.get("start") is True,
+        )
+        self.server.submissions.put(submission)
+        reply = submission.wait(self.server.reply_timeout)
+        if reply is None:
+            self._respond(503, {"error": "the app is busy, close any open dialog and try again"})
+        else:
+            self._respond(200 if reply.get("ok") else 500, reply)
+
+
+class Job(NamedTuple):
+    """One link and the options that were set when it was queued."""
+
+    url: str
+    quality: str
+    prefer_h264: bool
+    browser: str
+
+
 class _Tooltip:
     """Lightweight hover tooltip (used for the full output path)."""
 
@@ -209,7 +605,7 @@ class App(ctk.CTk):
 
         self.title("YT → Premiere")
         self.geometry("720x890")
-        self.minsize(640, 800)
+        self.minsize(640, 820)
 
         icon_path = os.path.join(_resource_dir(), "assets", "icon.ico")
         if IS_WINDOWS and os.path.isfile(icon_path):
@@ -231,9 +627,15 @@ class App(ctk.CTk):
         self.queue_total = 0
         self.current_title = ""
         self.js_runtimes = detect_js_runtimes()
+        self.jobs: list[Job] = []  # the running queue; grows while it runs
+        self.finished_urls: set[str] = set()  # saved, but still listed in the box
+        self.updating = False
+        self.new_cookies = False  # extension cookies arrived during this queue
 
         self._build_ui()
         self._restore_settings()
+        self._start_extension_server()
+        self._show_ytdlp_version()
 
         # Start ready to type; Cmd/Ctrl+Enter starts the queue.
         self.after(100, self.url_box.focus_set)
@@ -446,7 +848,23 @@ class App(ctk.CTk):
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._start_download,
         )
-        self.download_btn.grid(row=4, column=0, sticky="ew", padx=32, pady=(20, 28))
+        self.download_btn.grid(row=4, column=0, sticky="ew", padx=32, pady=(20, 8))
+
+        # ── Footer ───────────────────────────────────────────────────────
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=5, column=0, sticky="ew", padx=32, pady=(0, 10))
+        footer.grid_columnconfigure(0, weight=1)
+
+        self.footer_label = ctk.CTkLabel(
+            footer, text="", font=ctk.CTkFont(size=11), text_color=MUTED,
+            wraplength=440, justify="left",
+        )
+        self.footer_label.grid(row=0, column=0, sticky="w")
+
+        self.update_btn = ctk.CTkButton(
+            footer, text="Update yt-dlp", width=120, height=26,
+            font=ctk.CTkFont(size=12), command=self._update_ytdlp, **ghost,
+        )  # placed by _show_ytdlp_version when it is needed
 
     # ── Helpers ───────────────────────────────────────────────────────────
 
@@ -569,14 +987,7 @@ class App(ctk.CTk):
 
     def _collect_urls(self) -> list[str]:
         """Pull every YouTube link out of the box, in order, without duplicates."""
-        raw = self.url_box.get("1.0", "end")
-        seen, urls = set(), []
-        for match in URL_RE.findall(raw):
-            url = match.rstrip(".,;)]}\"'")
-            if url not in seen:
-                seen.add(url)
-                urls.append(url)
-        return urls
+        return extract_urls(self.url_box.get("1.0", "end"))
 
     def _refresh_count(self):
         n = len(self._collect_urls())
@@ -589,6 +1000,124 @@ class App(ctk.CTk):
         if len(title) > 70:
             title = title[:67] + "…"
         return f"[{self.queue_index}/{self.queue_total}] {title}"
+
+    # ── Browser extension ─────────────────────────────────────────────────
+
+    def _start_extension_server(self):
+        if IS_MAC:
+            # Cmd-Q would otherwise end the process without any Python cleanup.
+            self.createcommand("::tk::mac::Quit", self.destroy)
+
+        port = _extension_port()
+        self.extension_server = None
+        try:
+            self.extension_server = ExtensionServer(port)
+        except OSError:
+            # Most likely the native app; the footer mentions it. The cookie
+            # file may be in use only if the port belongs to another copy.
+            if not _another_copy_answers(port):
+                ExtensionCookies.forget()
+            return
+        ExtensionCookies.forget()  # never carry a sign-in over from a crashed session
+        atexit.register(ExtensionCookies.forget)
+        self.extension_server.start()
+        self._extension_poll = self.after(150, self._poll_extension)
+
+    def _poll_extension(self):
+        """Tk isn't thread safe, so links are picked up here, on its own thread."""
+        self._extension_poll = self.after(150, self._poll_extension)
+        while True:
+            try:
+                submission = self.extension_server.submissions.get_nowait()
+            except queue.Empty:
+                return
+            if not submission.claim():
+                continue  # the extension was already told it didn't work
+            try:
+                submission.answer(self._receive(submission))
+            except Exception as exc:
+                submission.answer({"error": str(exc) or "internal error"})
+
+    def _receive(self, submission: Submission) -> dict:
+        cookies_saved = bool(submission.cookies) and ExtensionCookies.save(submission.cookies)
+        if cookies_saved:
+            self.new_cookies = True
+
+        if not self.downloading and self.finished_urls:
+            # Don't run through clips that are already saved once more.
+            self._set_urls([u for u in self._collect_urls() if u not in self.finished_urls])
+            self.finished_urls.clear()
+
+        urls = extract_urls("\n".join(submission.urls))
+        listed = set(self._collect_urls())
+        new = [u for u in urls if u not in listed]
+        self._append_urls(new)
+        added = len(new)
+
+        if submission.start and self.downloading and not self.cancel_requested:
+            # Follow on after the running queue, unless already waiting in it.
+            waiting = {job.url for job in self.jobs[max(self.queue_index - 1, 0):]}
+            jobs = self._make_jobs([u for u in urls if u not in waiting])
+            self.jobs.extend(jobs)
+            self.queue_total = len(self.jobs)
+            added = len(jobs)
+        elif submission.start and not self.downloading and urls:
+            self._start_download()
+
+        return {
+            "ok": True,
+            "added": added,
+            "total": len(self._collect_urls()),
+            "downloading": self.downloading and not self.cancel_requested,
+            "cookies": cookies_saved,
+        }
+
+    def destroy(self):
+        if self.extension_server:
+            self.after_cancel(self._extension_poll)
+            self.extension_server.stop()
+            self.extension_server = None
+            ExtensionCookies.forget()  # only the copy that received them
+        super().destroy()
+
+    # ── yt-dlp version ────────────────────────────────────────────────────
+
+    def _show_ytdlp_version(self):
+        version = yt_dlp.version.__version__
+        stale = is_stale(version)
+        text = f"yt-dlp {version}"
+        if stale:
+            text += " is outdated, so downloads may fail"
+            if getattr(sys, "frozen", False):
+                # yt-dlp is baked into the packaged app; only a new build helps.
+                self.update_btn.configure(
+                    text="Get new version", command=lambda: webbrowser.open(RELEASES_URL))
+            self.update_btn.grid(row=0, column=1, sticky="e", padx=(12, 0))
+        if self.extension_server is None:
+            text += (f"  ·  Browser extension: port {_extension_port()} is in use, "
+                     "probably by the menu bar app" if IS_MAC else
+                     f"  ·  Browser extension: port {_extension_port()} is in use")
+        self.footer_label.configure(text=text)
+
+    def _update_ytdlp(self):
+        if self.updating:
+            return
+        if self.downloading:
+            self.footer_label.configure(text="Update yt-dlp once the downloads have finished.")
+            return
+        self.updating = True
+        self.update_btn.configure(state="disabled")
+        self.download_btn.configure(state="disabled")
+        self.footer_label.configure(text="Updating yt-dlp…")
+        threading.Thread(
+            target=lambda: self._ui(self._on_ytdlp_updated, update_ytdlp()), daemon=True,
+        ).start()
+
+    def _on_ytdlp_updated(self, message: str):
+        self.updating = False
+        self.update_btn.configure(state="normal")
+        self.download_btn.configure(state="normal")
+        self.footer_label.configure(text=message)
 
     # ── Actions ───────────────────────────────────────────────────────────
 
@@ -614,8 +1143,14 @@ class App(ctk.CTk):
         self.url_box.delete("1.0", "end")
         self._refresh_count()
 
+    def _make_jobs(self, urls: list) -> list[Job]:
+        # Tk variables must be read on the main thread, so resolve the options
+        # here and hand the worker plain values.
+        return [Job(url, self.quality_var.get(), self.prefer_h264_var.get(),
+                    self.cookies_var.get()) for url in urls]
+
     def _start_download(self):
-        if self.downloading:
+        if self.downloading or self.updating:
             return
 
         urls = self._collect_urls()
@@ -627,6 +1162,9 @@ class App(ctk.CTk):
 
         self.downloading = True
         self.cancel_requested = False
+        self.new_cookies = False
+        self.finished_urls.clear()
+        self.jobs = self._make_jobs(urls)
         self.queue_total = len(urls)
         self.queue_index = 0
 
@@ -638,14 +1176,7 @@ class App(ctk.CTk):
         self._set_queue_label(f"0 / {len(urls)} done")
         self._set_status("Starting…")
 
-        # Tk variables must be read on the main thread, so resolve the options
-        # here and hand the worker plain values.
-        threading.Thread(
-            target=self._run_queue,
-            args=(urls, self.quality_var.get(), self.prefer_h264_var.get(),
-                  self.cookies_var.get()),
-            daemon=True,
-        ).start()
+        threading.Thread(target=self._run_queue, args=(self.jobs,), daemon=True).start()
 
     def _cancel(self):
         if not self.downloading or self.cancel_requested:
@@ -793,30 +1324,34 @@ class App(ctk.CTk):
 
     # ── Download ─────────────────────────────────────────────────────────
 
-    def _run_queue(self, urls: list, quality: str, prefer_h264: bool,
-                   browser: str = COOKIES_OFF):
-        fmt = self._build_format(quality, prefer_h264)
-        is_audio = quality == AUDIO_ONLY
+    def _run_queue(self, jobs: list[Job], start: int = 0, done: int = 0,
+                   failures: list | None = None):
+        """Work through the jobs; the extension may append more meanwhile."""
+        failures = failures if failures is not None else []
+        cancelled = False
+        # Set when a problem would hit every remaining link, so they are left
+        # untouched: YouTube's bot check ("sign_in") or unreadable cookies ("cookies").
+        block_reason = None
 
-        done, failures, cancelled = 0, [], False
-        # Links left untouched because of a problem that would hit every one of
-        # them: YouTube's bot check ("sign_in") or unreadable cookies ("cookies").
-        blocked, block_reason = [], None
-
-        for idx, url in enumerate(urls, start=1):
+        idx = start
+        while idx < len(jobs):
             if self.cancel_requested:
                 cancelled = True
                 break
 
+            url, quality, prefer_h264, browser = jobs[idx]
+            idx += 1
             self.queue_index = idx
             self.current_title = ""
             self._ui(self._progress_indeterminate, False)
             self._ui(self.progress_bar.set, 0)
-            self._ui(self._set_status, f"[{idx}/{len(urls)}] fetching video info…")
+            self._ui(self._set_status, f"[{idx}/{len(jobs)}] fetching video info…")
 
             try:
-                self._download_one(url, fmt, is_audio, browser)
+                self._download_one(url, self._build_format(quality, prefer_h264),
+                                   quality == AUDIO_ONLY, browser)
                 done += 1
+                self.finished_urls.add(url)
             except _Cancelled:
                 cancelled = True
                 break
@@ -828,10 +1363,10 @@ class App(ctk.CTk):
                 msg = str(exc)
                 sign_in = self._needs_sign_in(msg)
                 if sign_in and browser == COOKIES_OFF:
-                    blocked, block_reason = urls[idx - 1:], "sign_in"
+                    block_reason = "sign_in"
                     break
                 if not sign_in and browser != COOKIES_OFF and "cookie" in msg.lower():
-                    blocked, block_reason = urls[idx - 1:], "cookies"
+                    block_reason = "cookies"
                     break
                 if sign_in:
                     failures.append((url, (
@@ -842,19 +1377,33 @@ class App(ctk.CTk):
                 else:
                     failures.append((url, self._humanize_error(msg)))
 
-            self._ui(self.queue_bar.set, idx / len(urls))
-            self._ui(self._set_queue_label, f"{done} / {len(urls)} done")
+            self._ui(self.queue_bar.set, idx / len(jobs))
+            self._ui(self._set_queue_label, f"{done} / {len(jobs)} done")
 
-        self._ui(self._on_queue_done, done, failures, cancelled, len(urls), is_audio,
-                 blocked, block_reason, browser)
+        self._ui(self._on_queue_done, jobs, idx, done, failures, cancelled, block_reason)
 
     def _download_one(self, url: str, fmt: str, is_audio: bool,
                       browser: str = COOKIES_OFF):
-        outtmpl = os.path.join(self.output_dir, "%(title)s.%(ext)s")
+        final_ext = ".mp3" if is_audio else ".mp4"
+        skipped = False
+
+        def skip_if_saved(info, *, incomplete):
+            nonlocal skipped
+            if incomplete:
+                return None
+            path = os.path.splitext(ydl.prepare_filename(info))[0] + final_ext
+            if not any(_already_downloaded(p, info["id"])
+                       for p in _final_names(path, info["id"])):
+                return None
+            skipped = True
+            return "already downloaded"
 
         ydl_opts: dict = {
             "format": fmt,
-            "outtmpl": outtmpl,
+            # A "%" in the folder name is not part of the template.
+            "outtmpl": os.path.join(self.output_dir.replace("%", "%%"), NAME_TEMPLATE
+                                    + (AUDIO_MARK if is_audio else "") + ".%(ext)s"),
+            "match_filter": skip_if_saved,
             "progress_hooks": [self._progress_hook],
             "quiet": True,
             "no_warnings": True,
@@ -874,6 +1423,10 @@ class App(ctk.CTk):
         if browser != COOKIES_OFF:
             # (browser, profile, keyring, container) — defaults for the rest.
             ydl_opts["cookiesfrombrowser"] = (browser.lower(), None, None, None)
+        elif cookies := ExtensionCookies.read():
+            # Handed over as a stream: yt-dlp writes its cookies back when it
+            # closes, which could undo newer ones or outlive the app's cleanup.
+            ydl_opts["cookiefile"] = io.StringIO(cookies)
 
         if is_audio:
             ydl_opts["postprocessors"] = [
@@ -895,29 +1448,37 @@ class App(ctk.CTk):
                 entries = [e for e in (info.get("entries") or []) if e]
                 if not entries:
                     raise RuntimeError("nothing to download at this URL")
-                info = entries[0]
+            else:
+                entries = [info]
 
-            if info.get("title"):
-                self.current_title = info["title"]
+        saved = False
+        for entry in entries:
+            if entry.get("title"):
+                self.current_title = entry["title"]
+            for download in entry.get("requested_downloads") or []:
+                path = download.get("filepath")
+                if not path or not os.path.isfile(path):
+                    continue
+                if not is_audio:
+                    path = self._ensure_compatible(path, entry.get("duration") or 0)
+                path = _claim_final_name(path, entry["id"])
+                _remember_download(path, entry["id"])
+                saved = True
+        if not saved and not skipped:
+            raise RuntimeError("the download produced no file")
 
-            if is_audio:
-                return
+    def _on_queue_done(self, jobs: list[Job], processed: int, done: int,
+                       failures: list, cancelled: bool, block_reason: str | None):
+        # The job that hit the problem and everything queued behind it so far.
+        blocked = jobs[processed - 1:] if block_reason else []
+        if not cancelled and not blocked and processed < len(jobs):
+            # More links came in just as the worker was finishing.
+            threading.Thread(
+                target=self._run_queue, args=(jobs, processed, done, failures), daemon=True,
+            ).start()
+            return
 
-            path = next(
-                (d.get("filepath") for d in (info.get("requested_downloads") or [])
-                 if d.get("filepath")),
-                None,
-            )
-            if not path:
-                path = os.path.splitext(ydl.prepare_filename(info))[0] + ".mp4"
-
-        if os.path.isfile(path):
-            self._ensure_compatible(path, info.get("duration") or 0)
-
-    def _on_queue_done(self, done: int, failures: list, cancelled: bool,
-                       total: int, is_audio: bool, blocked: list = (),
-                       block_reason: str | None = None,
-                       browser: str = COOKIES_OFF):
+        total = len(jobs)
         self.downloading = False
         self.cancel_requested = False
         self._progress_indeterminate(False)
@@ -926,7 +1487,17 @@ class App(ctk.CTk):
         self.progress_bar.set(0)
         self._set_queue_label(f"{done} / {total} done")
 
-        kind = "MP3" if is_audio else "Premiere Pro-ready MP4"
+        if blocked:
+            # Leave only the links that still need downloading in the box, so
+            # a retry (automatic or manual) doesn't redo the finished ones.
+            # Before any dialog: the extension can add links while one is open.
+            queued = {job.url for job in jobs}
+            pending = [job.url for job in blocked]
+            self._set_urls(pending + [u for u in self._collect_urls() if u not in queued])
+
+        formats = {job.quality == AUDIO_ONLY for job in jobs}
+        kind = ("media" if len(formats) > 1
+                else "MP3" if formats == {True} else "Premiere Pro-ready MP4")
 
         if cancelled:
             self._set_status(f"Cancelled — {done} of {total} finished")
@@ -945,13 +1516,15 @@ class App(ctk.CTk):
             )
 
         if blocked:
-            # Leave only the links that still need downloading in the box, so
-            # a retry (automatic or manual) doesn't redo the finished ones.
-            self._set_urls(list(blocked))
-            if block_reason == "sign_in":
+            if self.downloading:
+                return  # the extension restarted the queue behind the dialog
+            if block_reason == "sign_in" and self.new_cookies:
+                # The extension has just delivered the sign-in that was missing.
+                self._start_download()
+            elif block_reason == "sign_in":
                 self._on_sign_in_required(len(blocked))
             else:
-                self._on_cookie_read_failed(browser, len(blocked))
+                self._on_cookie_read_failed(blocked[0].browser, len(blocked))
             return
 
         if failures:
@@ -967,6 +1540,17 @@ class App(ctk.CTk):
     def _set_urls(self, urls: list):
         self.url_box.delete("1.0", "end")
         self.url_box.insert("1.0", "\n".join(urls))
+        self._refresh_count()
+
+    def _append_urls(self, urls: list):
+        """Add links to the box, which is read-only while a queue runs."""
+        if not urls:
+            return
+        existing = self.url_box.get("1.0", "end").strip()
+        self.url_box.configure(state="normal")
+        self.url_box.insert("end", ("\n" if existing else "") + "\n".join(urls))
+        if self.downloading:
+            self.url_box.configure(state="disabled")
         self._refresh_count()
 
     def _on_sign_in_required(self, pending: int):

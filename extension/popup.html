@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>YT → Premiere</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>YT → Premiere</h1>
+    <p id="status" role="status">Checking…</p>
+  </header>
+
+  <section id="video">
+    <p id="title"></p>
+    <p id="detail"></p>
+  </section>
+
+  <label class="option">
+    <span>Start right away</span>
+    <input type="checkbox" role="switch" id="start">
+  </label>
+  <label class="option">
+    <span>
+      Send my YouTube sign-in
+      <small id="sign-in-help">Gives your YouTube cookies to the app on this computer.</small>
+    </span>
+    <input type="checkbox" role="switch" id="sign-in" aria-describedby="sign-in-help">
+  </label>
+
+  <button id="send" type="button" disabled>Send to YT → Premiere</button>
+  <p id="message" role="status"></p>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

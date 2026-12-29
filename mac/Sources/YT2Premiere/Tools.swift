@@ -40,7 +40,9 @@ enum Tools {
     static var childEnvironment: [String: String] {
         var env = ProcessInfo.processInfo.environment
         let inherited = env["PATH"].map { [$0] } ?? []
-        env["PATH"] = ([managedBin.path] + searchDirs + inherited).joined(separator: ":")
+        // Binaries embedded in a packaged app come first, as in find(_:).
+        let bundled = Bundle.main.resourceURL.map { [$0.path] } ?? []
+        env["PATH"] = (bundled + [managedBin.path] + searchDirs + inherited).joined(separator: ":")
         return env
     }
 
@@ -51,122 +53,5 @@ enum Tools {
             return ["--js-runtimes", name]
         }
         return nil
-    }
-}
-
-/// Runs one child process, streaming stdout line by line.
-final class ProcessRunner: @unchecked Sendable {
-    struct Result {
-        let status: Int32
-        let lines: [String]
-        let stderr: String
-    }
-
-    private let lock = NSLock()
-    private var process: Process?
-
-    func cancel() {
-        lock.lock()
-        let running = process
-        lock.unlock()
-        if let running, running.isRunning { running.terminate() }
-    }
-
-    private func setProcess(_ proc: Process) {
-        lock.lock()
-        process = proc
-        lock.unlock()
-    }
-
-    func run(_ executable: URL, _ arguments: [String],
-             onLine: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Result {
-        let proc = Process()
-        proc.executableURL = executable
-        proc.arguments = arguments
-        proc.environment = Tools.childEnvironment
-        proc.standardInput = FileHandle.nullDevice
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        let state = StreamState(onLine: onLine)
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            state.appendOut(handle.availableData)
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            state.appendErr(handle.availableData)
-        }
-
-        setProcess(proc)
-
-        return try await withCheckedThrowingContinuation { continuation in
-            proc.terminationHandler = { finished in
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                state.appendOut(outPipe.fileHandleForReading.readDataToEndOfFile())
-                state.appendErr(errPipe.fileHandleForReading.readDataToEndOfFile())
-                let (lines, stderr) = state.finish()
-                continuation.resume(returning: Result(
-                    status: finished.terminationStatus, lines: lines, stderr: stderr))
-            }
-            do {
-                try proc.run()
-            } catch {
-                proc.terminationHandler = nil
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                continuation.resume(throwing: error)
-            }
-        }
-    }
-
-    /// Buffers pipe output; both pipes and the termination handler call in from
-    /// different queues, so everything goes through one lock.
-    private final class StreamState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var pending = Data()
-        private var lines: [String] = []
-        private var errData = Data()
-        private let onLine: @Sendable (String) -> Void
-
-        init(onLine: @escaping @Sendable (String) -> Void) { self.onLine = onLine }
-
-        func appendOut(_ data: Data) {
-            guard !data.isEmpty else { return }
-            lock.lock()
-            pending.append(data)
-            var ready: [String] = []
-            while let newline = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-                let chunk = pending[pending.startIndex..<newline]
-                pending.removeSubrange(pending.startIndex...newline)
-                if !chunk.isEmpty { ready.append(String(decoding: chunk, as: UTF8.self)) }
-            }
-            lines += ready
-            lock.unlock()
-            ready.forEach(onLine)
-        }
-
-        func appendErr(_ data: Data) {
-            guard !data.isEmpty else { return }
-            lock.lock()
-            errData.append(data)
-            lock.unlock()
-        }
-
-        func finish() -> ([String], String) {
-            lock.lock()
-            var tail: String?
-            if !pending.isEmpty {
-                tail = String(decoding: pending, as: UTF8.self)
-                pending.removeAll()
-            }
-            if let tail { lines.append(tail) }
-            let result = (lines, String(decoding: errData, as: UTF8.self))
-            lock.unlock()
-            if let tail { onLine(tail) }
-            return result
-        }
     }
 }

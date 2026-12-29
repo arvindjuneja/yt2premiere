@@ -23,12 +23,14 @@ struct YT2PremiereApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
+    private var signalSources: [DispatchSourceSignal] = []
 
     /// Launch options:
     ///   --window         also open the panel as a regular window
     ///   --queue <text>   queue every YouTube link found in <text> and start
     ///   --demo           open sample windows for screenshots (no downloads)
     func applicationDidFinishLaunching(_ notification: Notification) {
+        cleanUpOnSignals()
         let model = Engine.shared.model
         model.onShowWindow = { [weak self] in self?.showWindow() }
 
@@ -38,6 +40,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let flag = args.firstIndex(of: "--queue"), args.indices.contains(flag + 1) {
             model.text = args[flag + 1]
             model.submit()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Engine.shared.shutDown()
+    }
+
+    /// A plain `kill` skips applicationWillTerminate, so
+    /// downloads would keep running and the session cookies would stay on disk.
+    private func cleanUpOnSignals() {
+        for number in [SIGTERM, SIGINT, SIGHUP] {
+            signal(number, SIG_IGN)  // the source below takes over
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler {
+                MainActor.assumeIsolated { Engine.shared.shutDown() }
+                exit(0)
+            }
+            source.resume()
+            signalSources.append(source)
         }
     }
 

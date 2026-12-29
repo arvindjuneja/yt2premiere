@@ -108,9 +108,23 @@ public final class FrostModel: ObservableObject {
         }
     }
 
+    /// Options that apply to one run only (e.g. cookies allowed for a retry).
+    private var runOverride: (run: UUID, options: ExportOptions)?
+
     private func dispatch(_ jobs: [Clip], _ override: ExportOptions? = nil) {
         guard !jobs.isEmpty else { return }
-        onRun?(Request(run: batch.run, clips: jobs, options: override ?? options))
+        if let override { runOverride = (batch.run, override) }
+        // Clips that join a run later download the same way as the rest of it.
+        let active = runOverride.flatMap { $0.run == batch.run ? $0.options : nil }
+        onRun?(Request(run: batch.run, clips: jobs, options: active ?? options))
+    }
+
+    /// Start the clips that wait for a sign-in again with the saved options,
+    /// e.g. once the browser extension has handed over cookies.
+    public func resumePaused() {
+        guard onRun != nil, !batch.busy, !batch.paused.isEmpty else { return }
+        notice = nil
+        dispatch(batch.retry(batch.paused + batch.queued))
     }
 
     public func retry(_ subset: [Clip]) {

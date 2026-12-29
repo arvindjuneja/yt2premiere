@@ -1,0 +1,15 @@
+{
+  "name": "yt2premiere-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "lint": "npx --yes web-ext lint",
+    "build": "npx --yes web-ext build --overwrite-dest",
+    "icons": "swift scripts/make_icons.swift icons"
+  },
+  "webExt": {
+    "artifactsDir": "dist",
+    "ignoreFiles": ["package.json", "README.md", "scripts", "test", "dist"]
+  }
+}

@@ -14,3 +14,7 @@ dist/
 # Native macOS app build output
 mac/.build/
 mac/dist/
+
+# Downloaded binaries for ready-made builds
+packaging/bin/
+packaging/bin-*/

@@ -132,6 +132,19 @@ The banner at the top of this page is a real capture: `YT2Premiere --demo` opens
 
 <br/>
 
+## 🧩 Browser extension
+
+Send the YouTube video you're watching straight to the app: click the toolbar button, or right-click a video page or a YouTube link. Works with both the macOS app and the Python app.
+
+- **Firefox** (140+): open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on…** and pick `extension/manifest.json`. Firefox removes it when it quits.
+- **Chrome** (121+): open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked** and pick the `extension` folder.
+
+The app has to be running; it listens on `127.0.0.1:47823`, on this computer only. If both apps are open, the first one started gets the links. "Start right away" is on by default; turn it off to only add videos to the list.
+
+**Send my YouTube sign-in** is off by default. Turn it on for videos that need an account, or when YouTube asks to confirm you're not a bot. Your YouTube cookies then go to the app on this computer, are used only while "Browser cookies" is Off, and are deleted when the app quits (or at the next launch if it was force-quit). More in [extension/README.md](extension/README.md).
+
+<br/>
+
 ## 🖥️ How to use
 
 <p align="center">
@@ -204,6 +217,13 @@ resolutions are AV1/VP9 only, so they will be re-encoded.
 <br/>
 
 ## 🩹 Troubleshooting
+
+<details>
+<summary><strong>Two videos with the same title, or downloading one again</strong></summary>
+
+Files are saved as `Title.mp4`. If a different video already has that name, the new one becomes `Title [video id].mp4`; nothing is overwritten. A video that is already in the output folder finishes at once, so to get it in another quality, delete the old file first.
+
+</details>
 
 <details>
 <summary><strong>"Sign in to confirm you're not a bot"</strong></summary>

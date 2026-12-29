@@ -9,8 +9,12 @@ let package = Package(
         .target(name: "FrostCore"),
         // The "Frost" panel shown in the window and the menu bar popover.
         .target(name: "FrostUI", dependencies: ["FrostCore"]),
+        // Downloads, conversion and the browser extension's endpoint: no
+        // windows, unit tested.
+        .target(name: "DownloadKit", dependencies: ["FrostUI", "FrostCore"]),
         // The app: wires the panel to yt-dlp and ffmpeg.
-        .executableTarget(name: "YT2Premiere", dependencies: ["FrostUI", "FrostCore"]),
+        .executableTarget(name: "YT2Premiere", dependencies: ["DownloadKit", "FrostUI", "FrostCore"]),
         .testTarget(name: "FrostTests", dependencies: ["FrostCore"]),
+        .testTarget(name: "DownloadKitTests", dependencies: ["DownloadKit", "FrostUI", "FrostCore"]),
     ]
 )
