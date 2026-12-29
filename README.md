@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/screenshot.png" alt="YT → Premiere" width="620" />
+  <img src="assets/hero.png" alt="YT → Premiere — the macOS menu bar app in light and dark" width="100%" />
 </p>
 
 <h1 align="center">YT → Premiere</h1>
@@ -128,9 +128,16 @@ Needs macOS 14 or newer and Xcode to build; the glass backdrop uses Liquid Glass
 
 Click the menu bar icon for the panel; choose **Open window** from the ··· menu for a regular window. `swift test` in `mac/` runs the queue and link-parser tests.
 
+The banner at the top of this page is a real capture: `YT2Premiere --demo` opens the two sample windows it shows (made-up videos, nothing is downloaded).
+
 <br/>
 
 ## 🖥️ How to use
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="The cross-platform Python app" width="520" /><br/>
+  <sub>The cross-platform Python app (macOS & Windows)</sub>
+</p>
 
 | Step | Action |
 |:---:|---|

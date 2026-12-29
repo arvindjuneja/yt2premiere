@@ -38,6 +38,7 @@ final class Engine {
         model.browsers = Self.detectedBrowsers() + ["Safari"]
         model.options = loadOptions()
         model.launchAtLogin = SMAppService.mainApp.status == .enabled
+        model.authorLink = ("@ajuneja", URL(string: "https://instagram.com/ajuneja")!)
 
         // Remember every change to the options for the next launch.
         model.$options.dropFirst().sink { [weak self] in self?.save($0) }.store(in: &observers)

@@ -211,6 +211,11 @@ public struct FrostPanel: View {
                     .buttonStyle(TextAction()).disabled(model.batch.busy)
                     .help("Update yt-dlp")
             }
+            if let author = model.authorLink {
+                Button(author.label) { NSWorkspace.shared.open(author.url) }
+                    .buttonStyle(TextAction())
+                    .help(author.url.absoluteString)
+            }
         }.font(.system(size: 12))
     }
 }

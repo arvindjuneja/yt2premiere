@@ -24,6 +24,8 @@ public final class FrostModel: ObservableObject {
     @Published public var updateAvailable = false
     @Published public var launchAtLogin = false
     @Published public var notice: String?
+    /// Optional credit shown at the right of the footer; opens in the browser.
+    @Published public var authorLink: (label: String, url: URL)?
     @Published public var qualities = ["480p SD", "720p HD", "1080p Full HD", "1440p QHD", "2160p 4K"]
     @Published public var browsers = ["Firefox", "Chrome", "Safari"]
 
