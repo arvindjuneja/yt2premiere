@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """YT → Premiere — Download YouTube clips as Premiere Pro-ready MP4s."""
 
+import json
 import os
 import platform
 import re
@@ -136,6 +137,36 @@ def _detect_browsers() -> list[str]:
     return [b for b in COOKIE_BROWSERS if b in dirs and os.path.isdir(dirs[b])]
 
 
+def _settings_path() -> Path:
+    """Per-user settings file, in the OS's usual place for app data."""
+    home = Path.home()
+    if IS_MAC:
+        base = home / "Library" / "Application Support" / "YT2Premiere"
+    elif IS_WINDOWS:
+        base = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming")) / "YT2Premiere"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "yt2premiere"
+    return base / "settings.json"
+
+
+def _load_settings() -> dict:
+    try:
+        data = json.loads(_settings_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_settings(data: dict) -> None:
+    """Best effort: a read-only or missing config dir must never break the app."""
+    try:
+        path = _settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
 class _Tooltip:
     """Lightweight hover tooltip (used for the full output path)."""
 
@@ -187,7 +218,12 @@ class App(ctk.CTk):
             except Exception:
                 pass
 
-        self.output_dir = DEFAULT_OUTPUT_DIR
+        self.settings = _load_settings()
+        saved_dir = self.settings.get("output_dir")
+        self.output_dir = (
+            saved_dir if isinstance(saved_dir, str) and os.path.isdir(saved_dir)
+            else DEFAULT_OUTPUT_DIR
+        )
         self.downloading = False
         self.cancel_requested = False
         self._proc = None  # currently running ffmpeg process, if any
@@ -197,6 +233,7 @@ class App(ctk.CTk):
         self.js_runtimes = detect_js_runtimes()
 
         self._build_ui()
+        self._restore_settings()
 
         # Start ready to type; Cmd/Ctrl+Enter starts the queue.
         self.after(100, self.url_box.focus_set)
@@ -433,6 +470,33 @@ class App(ctk.CTk):
 
     def _set_appearance(self, choice: str):
         ctk.set_appearance_mode(choice.lower())
+        self.appearance_seg.set(choice)
+        self._persist_settings()
+
+    def _restore_settings(self):
+        """Apply the choices saved by the previous session, then keep saving."""
+        saved = self.settings
+        if saved.get("quality") in QUALITY_OPTIONS:
+            self.quality_var.set(saved["quality"])
+        if isinstance(saved.get("prefer_h264"), bool):
+            self.prefer_h264_var.set(saved["prefer_h264"])
+        if saved.get("cookies") in [COOKIES_OFF] + COOKIE_BROWSERS:
+            self.cookies_var.set(saved["cookies"])
+        if saved.get("appearance") in ("Light", "Dark"):
+            self.appearance_seg.set(saved["appearance"])
+            ctk.set_appearance_mode(saved["appearance"].lower())
+
+        for var in (self.quality_var, self.prefer_h264_var, self.cookies_var):
+            var.trace_add("write", lambda *_: self._persist_settings())
+
+    def _persist_settings(self):
+        _save_settings({
+            "quality": self.quality_var.get(),
+            "prefer_h264": bool(self.prefer_h264_var.get()),
+            "cookies": self.cookies_var.get(),
+            "appearance": self.appearance_seg.get(),
+            "output_dir": self.output_dir,
+        })
 
     def _open_folder(self, path: str):
         try:
@@ -533,6 +597,7 @@ class App(ctk.CTk):
         if chosen:
             self.output_dir = chosen
             self.dir_label.configure(text=self._short_path(chosen))
+            self._persist_settings()
 
     def _paste_urls(self):
         try:

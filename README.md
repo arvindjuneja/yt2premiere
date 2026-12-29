@@ -108,6 +108,28 @@ python app.py           REM or: run.bat
 
 <br/>
 
+## 🍏 Native macOS app (menu bar)
+
+A native SwiftUI build lives in [`mac/`](mac). It sits in the menu bar, uses a see-through glass panel, and drives the same yt-dlp + ffmpeg pipeline.
+
+```bash
+brew install ffmpeg deno
+./mac/build.sh
+open mac/dist/YT2Premiere.app
+```
+
+Needs macOS 14 or newer and Xcode to build; the glass backdrop uses Liquid Glass on macOS 26 and a plain blur on older systems.
+
+- **Always-on link field** — paste, type or drag links in at any time; links added during a download join the queue.
+- **Queue with thumbnails** — per-video progress, retry for a single failed video, remove or clear.
+- **Bot-check rescue** — when YouTube asks for a sign-in, one button retries with your browser's cookies.
+- **Built-in yt-dlp updates** — the app downloads the official yt-dlp build into its own folder and updates it from the panel.
+- **Remembers your settings** — quality, H.264 preference, cookies browser and folder.
+
+Click the menu bar icon for the panel; choose **Open window** from the ··· menu for a regular window. `swift test` in `mac/` runs the queue and link-parser tests.
+
+<br/>
+
 ## 🖥️ How to use
 
 | Step | Action |
