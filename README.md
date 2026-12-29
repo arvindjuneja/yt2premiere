@@ -334,4 +334,4 @@ If it still isn't found, add the ffmpeg `bin` folder to your system PATH manuall
 
 ## 📄 License
 
-MIT — use it however you want.
+[MIT](LICENSE) — use it however you want.
