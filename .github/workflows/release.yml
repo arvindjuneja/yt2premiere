@@ -23,6 +23,8 @@ env:
 jobs:
   version:
     runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.published.outputs.published }}
     steps:
       - name: Check the tag name
         run: |
@@ -38,12 +40,27 @@ jobs:
           [ -z "$sha" ] || [ "$sha" = "$GITHUB_SHA" ] ||
             { echo "::error::$TAG already exists on $sha, not on $GITHUB_SHA"; exit 1; }
 
+      # Publishing a draft creates its tag, which starts this workflow again.
+      - name: Check whether the release is already published
+        id: published
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null) || draft=""
+          if [ "$draft" = false ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TAG is already published; nothing to build"
+          fi
+
   test:
     needs: version
+    if: needs.version.outputs.published != 'true'
     uses: ./.github/workflows/ci.yml
 
   macos:
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
@@ -72,6 +89,7 @@ jobs:
 
   windows:
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -107,6 +125,7 @@ jobs:
 
   extension:
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

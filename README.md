@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/macOS-compatible-blue?logo=apple&logoColor=white" alt="macOS" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Windows-compatible-blue?logo=windows&logoColor=white" alt="Windows" /></a>
+  <a href="#-download"><img src="https://img.shields.io/badge/macOS-compatible-blue?logo=apple&logoColor=white" alt="macOS" /></a>
+  <a href="#-download"><img src="https://img.shields.io/badge/Windows-compatible-blue?logo=windows&logoColor=white" alt="Windows" /></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776ab?logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/codec-H.264%20%2B%20AAC-green" alt="H.264 + AAC" />
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License" />
@@ -65,7 +65,19 @@ Browsers play them fine — but **Premiere Pro, Final Cut, and QuickTime** choke
 
 <br/>
 
-## 🚀 Quick start
+## 📦 Download
+
+No Python, Homebrew or terminal needed. Get the files from the [latest release](https://github.com/arvindjuneja/yt2premiere/releases/latest):
+
+- **macOS 14 or newer** (Apple silicon and Intel): unzip the `macos` file and drag YT2Premiere.app to Applications. The app is not notarized by Apple, so macOS blocks the first launch: open **System Settings → Privacy & Security** and click **Open Anyway**. It then lives in the menu bar.
+- **Windows** (64-bit): unzip the `windows-x64` file and run `YT2Premiere.exe`, keeping the `_internal` folder next to it. If SmartScreen appears, click **More info → Run anyway**.
+- **Browser extension**: unzip the `extension` file and load it as described [below](#-browser-extension).
+
+The app downloads include FFmpeg (GPLv3) and Deno (MIT), with licence texts and source links in the `licenses` folder.
+
+<br/>
+
+## 🚀 Run from source
 
 ### macOS
 
