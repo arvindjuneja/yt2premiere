@@ -10,3 +10,7 @@ dist/
 
 # Local tooling
 .claude/
+
+# Native macOS app build output
+mac/.build/
+mac/dist/
